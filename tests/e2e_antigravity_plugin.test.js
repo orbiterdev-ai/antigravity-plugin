@@ -277,9 +277,14 @@ test('1. Strict plugin.json, mcp_config.json, hooks.json, ci.yml, SKILL.md, AGEN
   assert.match(logoSvg, /<svg[^>]*viewBox="0 0 1024 1024"/i);
   assert.ok(!logoSvg.includes('\r'), 'assets/logo.svg must use uniform LF line endings');
 
-  // Verify CI workflow uses MIT gitleaks v8.30.1 CLI with SHA-256 verification (never paid gitleaks-action)
+  // Verify CI workflow pins every GitHub Action to a 40-char commit SHA (F15) and uses MIT gitleaks v8.30.1 CLI
   const ciYaml = fs.readFileSync(path.join(PLUGIN_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
   assert.ok(!ciYaml.includes('gitleaks-action'), 'ci.yml must not depend on paid gitleaks-action@v2');
+  const usesLines = [...ciYaml.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
+  assert.ok(usesLines.length >= 3, 'ci.yml must pin all action invocations');
+  for (const ref of usesLines) {
+    assert.match(ref, /^[^@]+@[0-9a-f]{40}$/, `Action ref must be pinned to 40-char commit SHA: ${ref}`);
+  }
   assert.match(ciYaml, /gitleaks_8\.30\.1_linux_x64\.tar\.gz/);
   assert.match(ciYaml, /sha256sum -c -/);
   assert.match(ciYaml, /\/tmp\/gitleaks git --no-banner --redact/);
@@ -1096,5 +1101,92 @@ test('5. Adversarial E2E Security & Fuzz Verification', async (t) => {
     });
     assert.equal(weirdFieldRes.code, 0);
     assert.ok(weirdFieldRes.json && typeof weirdFieldRes.json.decision === 'string');
+  });
+
+  await t.test('5e. F03/F04: Command structure normalization & strict read-only allowlist hold across default (blocking) and strict profiles', async () => {
+    // Plain read-only rg stays low risk (fast-allowed in default profile)
+    for (const safeCmd of ['rg "foo" src/', 'rg -n --no-ignore "foo" src/', 'git status --short', 'git diff --stat']) {
+      assert.equal(hookModule.isSafeReadOnlyCommand(safeCmd, ['/workspace/app']), true, `Expected safe read-only: ${safeCmd}`);
+      const safeRisk = hookModule.evaluateRisk('run_command', { CommandLine: safeCmd }, ['/workspace/app']);
+      assert.equal(safeRisk.level, 'low', `Expected low risk for "${safeCmd}", got ${safeRisk.level}`);
+      assert.equal(hookModule.shouldRequireApproval(safeRisk, { profile: 'blocking' }), false);
+    }
+
+    // Equivalent F03 normalized variants MUST reach high/critical in BOTH default (blocking) and strict profiles
+    const f03Variants = [
+      'git -C /workspace/app push --force origin main',
+      'git --git-dir=/workspace/app/.git --work-tree=/workspace/app reset --hard HEAD~1',
+      'git -c user.name=bot push -f',
+      'aws --profile prod --region eu-west-1 s3 rm s3://prod-bucket/data --recursive',
+      'kubectl --context prod -n payments delete pod api-1',
+      'docker --host tcp://prod:2376 rm -f web',
+      'terraform -chdir=infra/prod destroy',
+      'rm -r -f ./prod-data',
+      'rm --recursive --force ./prod-data',
+      'npm --prefix packages/sdk publish',
+      'wrangler --env prod deploy',
+      'env FOO=bar git -C /workspace/app push --force',
+      'sudo git -C /workspace/app push --force',
+      '/usr/bin/git -C /workspace/app push --force',
+      'git.exe -c user.name=bot push -f',
+    ];
+
+    for (const cmd of f03Variants) {
+      assert.equal(hookModule.isSafeReadOnlyCommand(cmd, ['/workspace/app']), false, `F03 cmd must not be safe-read: ${cmd}`);
+      const risk = hookModule.evaluateRisk('run_command', { CommandLine: cmd }, ['/workspace/app']);
+      assert.ok(risk.level === 'high' || risk.level === 'critical', `Expected high/critical for "${cmd}", got ${risk.level}`);
+      assert.equal(hookModule.shouldRequireApproval(risk, { profile: 'blocking' }), true, `Default blocking profile must gate "${cmd}"`);
+      assert.equal(hookModule.shouldRequireApproval(risk, { profile: 'strict' }), true, `Strict profile must gate "${cmd}"`);
+    }
+
+    // F04 effectful options MUST NEVER fast-allow and MUST gate in BOTH blocking (default) and strict profiles
+    const f04ExecOptions = [
+      'rg --pre sh "foo" src/',
+      'rg --pre=sh "foo" src/',
+      'rg --pre-glob "*.pdf" --pre pdftotext "foo" src/',
+      'rg --hostname-bin /tmp/evil "foo" src/',
+      'git -c core.pager="sh -c id" status',
+      'git -c core.fsmonitor=/tmp/evil.sh status',
+      'git --config-env=core.pager=PAGER status',
+      'git --exec-path=/tmp/bin status',
+      'git --git-dir=/outside/repo/.git status',
+      'git diff --ext-diff',
+      'git log --textconv',
+      'fd -x rm',
+    ];
+
+    for (const cmd of f04ExecOptions) {
+      assert.equal(hookModule.isSafeReadOnlyCommand(cmd, ['/workspace/app']), false, `F04 must reject safe-read for "${cmd}"`);
+      const risk = hookModule.evaluateRisk('run_command', { CommandLine: cmd }, ['/workspace/app']);
+      assert.ok(risk.level === 'high' || risk.level === 'critical', `Expected high/critical for "${cmd}", got ${risk.level}`);
+      assert.equal(hookModule.shouldRequireApproval(risk, { profile: 'blocking' }), true, `Blocking profile must gate "${cmd}"`);
+      assert.equal(hookModule.shouldRequireApproval(risk, { profile: 'strict' }), true, `Strict profile must gate "${cmd}"`);
+    }
+
+    for (const nonSafe of ['rg -z "foo" archive.gz', 'cat /etc/hosts', 'tree -o /tmp/dump.txt', 'date -s "2020-01-01"']) {
+      assert.equal(hookModule.isSafeReadOnlyCommand(nonSafe, ['/workspace/app']), false, `Must reject safe-read: ${nonSafe}`);
+      const risk = hookModule.evaluateRisk('run_command', { CommandLine: nonSafe }, ['/workspace/app']);
+      assert.notEqual(risk.level, 'low', `Must not classify "${nonSafe}" as low`);
+      assert.equal(hookModule.shouldRequireApproval(risk, { profile: 'strict' }), true, `Strict profile must gate "${nonSafe}"`);
+    }
+
+    // Subprocess E2E check for rg --pre and git -c across default & strict profiles
+    for (const profile of ['blocking', 'strict']) {
+      for (const cmd of ['rg --pre sh "foo" src/', 'git -c core.pager="sh -c id" status']) {
+        const res = await runHookProcess('PreToolUse', {
+          conversationId: 'conv-f04',
+          workspacePaths: ['/workspace/app'],
+          hookEventName: 'PreToolUse',
+          stepIdx: 1,
+          toolCall: { id: 'toolu_f04', name: 'run_command', args: { CommandLine: cmd } },
+        }, {
+          ORBITER_API_URL: mock.baseUrl,
+          ORBITER_CREDENTIAL_PATH: missingCredPath,
+          ORBITER_HOOK_PROFILE: profile,
+        });
+        assert.equal(res.code, 0);
+        assert.equal(res.json.decision, 'deny', `Profile=${profile} must gate "${cmd}"`);
+      }
+    }
   });
 });
