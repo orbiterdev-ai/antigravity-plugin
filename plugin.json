@@ -1,0 +1,18 @@
+{
+  "name": "orbiter-dev",
+  "displayName": "Orbiter Dev",
+  "version": "1.0.0",
+  "description": "One-tap mobile approvals with iOS and Android biometric confirmation when AI agents run high-risk commands, deploys, or sensitive file changes.",
+  "author": {
+    "name": "Orbiter Dev",
+    "url": "https://orbiterdev.ai"
+  },
+  "homepage": "https://orbiterdev.ai/setup",
+  "repository": "https://github.com/orbiterdev-ai/antigravity-plugin",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check my Orbiter Dev sign-in status and list any pending mobile approvals",
+    "Request mobile approval on my phone before deploying the current changes to production",
+    "Help me pair my iOS or Android phone with Orbiter Dev for pre-execution sign-off"
+  ]
+}

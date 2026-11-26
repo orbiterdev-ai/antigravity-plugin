@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "orbiter-dev": {
+      "url": "https://mcp.orbiterdev.ai/mcp"
+    }
+  }
+}

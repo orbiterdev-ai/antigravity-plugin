@@ -1,0 +1,36 @@
+{
+  "orbiter-mobile-approval-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/orbiter-antigravity-hook.cjs PreToolUse",
+            "timeout": 300
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/orbiter-antigravity-hook.cjs PostToolUse",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/orbiter-antigravity-hook.cjs Stop",
+        "timeout": 30
+      }
+    ]
+  }
+}
