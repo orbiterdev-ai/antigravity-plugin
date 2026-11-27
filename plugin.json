@@ -1,4 +1,5 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "orbiter-dev",
   "displayName": "Orbiter Dev",
   "version": "1.0.0",
@@ -9,6 +10,19 @@
   },
   "homepage": "https://orbiterdev.ai/setup",
   "repository": "https://github.com/orbiterdev-ai/antigravity-plugin",
+  "license": "MIT",
+  "keywords": [
+    "orbiter",
+    "approvals",
+    "human-in-the-loop",
+    "security",
+    "governance",
+    "mcp",
+    "hooks",
+    "ios",
+    "android",
+    "biometric"
+  ],
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Check my Orbiter Dev sign-in status and list any pending mobile approvals",

@@ -36,6 +36,7 @@ const DEFAULT_TIMEOUT_SECONDS = 300;
 const DEFAULT_POLL_INTERVAL_MS = 2000;
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MAX_JSON_DEPTH = 64;
+const MAX_CREDENTIAL_FILE_BYTES = 64 * 1024;
 
 const TARGET_PATH_KEYS = [
   'TargetFile',
@@ -98,6 +99,7 @@ const MUTATING_FILE_TOOLS = new Set([
 ]);
 
 const CRITICAL_COMMAND_PATTERNS = [
+  /\brm\s+-[a-z]*[rf][a-z]*\s+(?:\/(?:\s|["']|$)|\/\*|[a-z]:\\)/i,
   /\brm\b(?=[\s\S]*(?:\s-[a-z]*r[a-z]*\b|\s--recursive\b))(?=[\s\S]*(?:\s-[a-z]*f[a-z]*\b|\s--force\b))/i,
   /\bremove-item\b[\s\S]*\s-(?:recurse|force)\b/i,
   /\b(?:format-volume|clear-disk|initialize-disk|stop-computer|restart-computer)\b/i,
@@ -148,6 +150,7 @@ const HIGH_RISK_COMMAND_PATTERNS = [
   /\beval\s+/i,
   /\bfind\b[\s\S]*\s-(?:delete|exec|execdir|ok|okdir)\b/i,
   /\bawk\b[\s\S]*\bsystem\s*\(/i,
+  /\b(?:deploy|merge)\b[\s\S]*\b(?:prod|production|main|master)\b|\b(?:prod|production|main|master)\b[\s\S]*\b(?:deploy|merge)\b/i,
 ];
 
 const CREDENTIAL_PATH_PATTERNS = [
@@ -164,6 +167,7 @@ const CREDENTIAL_PATH_PATTERNS = [
   /(^|[\\/\s"'=])credentials?(?:\.[A-Za-z0-9_-]+)?(?=$|[\s\\/"'`,:;])/i,
   /\.(?:pem|key|p8|p12|pfx|jks)(?=$|[\s\\/"'`,:;])/i,
   /(?:^|[\s"'=])\/etc\/(?:shadow|passwd|sudoers)(?=$|[\s"'`,:;])/i,
+  /\b(?:production\.ya?ml|private\s+key|aws_secret|api_key)\b/i,
 ];
 
 const INFRA_WRITE_PATH_PATTERNS = [
@@ -1823,7 +1827,10 @@ function resolveHomeDir(env = process.env) {
 
 function readCredentialFile(filePath) {
   try {
-    if (!fs.existsSync(filePath)) return null;
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CREDENTIAL_FILE_BYTES) {
+      return null;
+    }
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw);
     if (!isRecord(parsed)) return null;
@@ -1843,6 +1850,16 @@ function resolveCredentials(env = process.env) {
       backendUrl: extractString(env, ['ORBITER_API_URL', 'ORBITER_SERVER_URL']),
       source: 'env:ORBITER_TOKEN',
     };
+  }
+  if (typeof env.ORBITER_API_KEY === 'string' && env.ORBITER_API_KEY.trim().length > 0) {
+    return {
+      token: env.ORBITER_API_KEY.trim(),
+      backendUrl: extractString(env, ['ORBITER_API_URL', 'ORBITER_SERVER_URL']),
+      source: 'env:ORBITER_API_KEY',
+    };
+  }
+  if (env.ORBITER_DISABLE_CREDENTIAL_FILE === '1' || env.ORBITER_DISABLE_CREDENTIAL_FILE === 'true') {
+    return null;
   }
 
   // If explicit path is configured, strictly honor only that path (never fall back to host defaults).

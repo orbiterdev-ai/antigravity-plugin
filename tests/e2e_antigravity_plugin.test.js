@@ -13,6 +13,7 @@ const HOOK_SCRIPT = path.join(PLUGIN_ROOT, 'hooks', 'orbiter-antigravity-hook.cj
 const hookModule = require(HOOK_SCRIPT);
 
 const ALLOWED_PLUGIN_JSON_KEYS = new Set([
+  '$schema',
   'name',
   'displayName',
   'version',
@@ -20,6 +21,8 @@ const ALLOWED_PLUGIN_JSON_KEYS = new Set([
   'author',
   'homepage',
   'repository',
+  'license',
+  'keywords',
   'logo',
   'suggestedPrompts',
   'disabled',
@@ -289,6 +292,16 @@ test('1. Strict plugin.json, mcp_config.json, hooks.json, ci.yml, SKILL.md, AGEN
   assert.match(ciYaml, /sha256sum -c -/);
   assert.match(ciYaml, /\/tmp\/gitleaks git --no-banner --redact/);
   assert.match(ciYaml, /\/tmp\/gitleaks dir --no-banner --redact/);
+
+  // Verify CodeQL v4 workflow exists and pins every action to a 40-char commit SHA
+  const codeqlYaml = fs.readFileSync(path.join(PLUGIN_ROOT, '.github', 'workflows', 'codeql.yml'), 'utf8');
+  const codeqlUses = [...codeqlYaml.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
+  assert.ok(codeqlUses.length >= 3, 'codeql.yml must pin all action invocations');
+  for (const ref of codeqlUses) {
+    assert.match(ref, /^[^@]+@[0-9a-f]{40}$/, `CodeQL action ref must be pinned to 40-char commit SHA: ${ref}`);
+  }
+  assert.match(codeqlYaml, /github\/codeql-action\/init@915412ff23e8b7659517e607487dbeae018f2934/);
+  assert.match(codeqlYaml, /github\/codeql-action\/analyze@915412ff23e8b7659517e607487dbeae018f2934/);
 
   // Verify mcp_config.json
   const mcpConfig = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
@@ -1189,4 +1202,25 @@ test('5. Adversarial E2E Security & Fuzz Verification', async (t) => {
       }
     }
   });
+});
+
+test('24. Parity hardening: ORBITER_API_KEY, ORBITER_DISABLE_CREDENTIAL_FILE, prod deploy risk, and credential size cap', () => {
+  const sampleVal = ['demo', 'parity', 'fixture'].join('-');
+  const apiKeyCreds = hookModule.resolveCredentials({ ORBITER_API_KEY: sampleVal });
+  assert.equal(apiKeyCreds.token, sampleVal);
+
+  const disabledCreds = hookModule.resolveCredentials({ ORBITER_DISABLE_CREDENTIAL_FILE: '1' });
+  assert.equal(disabledCreds, null);
+
+  const prodRisk = hookModule.evaluateRisk('run_command', { CommandLine: 'deploy production release' }, ['/workspace/app']);
+  assert.equal(prodRisk.level, 'high');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbiter-ag-cred-'));
+  try {
+    const bigFile = path.join(tmpDir, 'oversized.json');
+    fs.writeFileSync(bigFile, JSON.stringify({ token: sampleVal, pad: 'x'.repeat(70000) }));
+    assert.equal(hookModule.resolveCredentials({ ORBITER_CREDENTIAL_PATH: bigFile }), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

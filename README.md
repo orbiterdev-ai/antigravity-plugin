@@ -16,7 +16,7 @@ One-tap human sign-off on your phone (iOS and Android biometrics) when AI agents
 
 ## Quick Setup
 
-1. Install the **Orbiter Dev** plugin from the Google Antigravity Agent Marketplace (or load this directory locally via `agy plugin`).
+1. Install the **Orbiter Dev** plugin directly from GitHub (`agy plugin install https://github.com/orbiterdev-ai/antigravity-plugin`), from the Google Antigravity Agent Marketplace, or from a local directory (`agy plugin install .`).
 2. Pair your iOS or Android phone at **[https://orbiterdev.ai/setup](https://orbiterdev.ai/setup)** to enable push notifications (APNs on iOS, FCM on Android) and biometric confirmation (Face ID and Android biometrics).
 3. Authenticate the hosted MCP server via OAuth 2.1 when prompted, and configure local hook credentials via `ORBITER_TOKEN` or `~/.orbiter/credentials.json`.
 
@@ -25,7 +25,7 @@ One-tap human sign-off on your phone (iOS and Android biometrics) when AI agents
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `ORBITER_API_URL` | `https://api.orbiterdev.ai` | Orbiter approval backend URL (HTTPS required; `http://127.0.0.1` / `localhost` allowed for local dev) |
-| `ORBITER_TOKEN` | (reads `~/.orbiter/credentials.json`) | Operator API token for the hook runner |
+| `ORBITER_TOKEN` / `ORBITER_API_KEY` | (reads `~/.orbiter/credentials.json`) | Operator API token for the hook runner (set `ORBITER_DISABLE_CREDENTIAL_FILE=1` to disable local file fallback) |
 | `ORBITER_CREDENTIAL_PATH` | `~/.orbiter/credentials.json` | Custom path to JSON credentials file |
 | `ORBITER_MIN_RISK` | `high` | Minimum risk tier (`low`, `medium`, `high`, `critical`) requiring mobile approval |
 | `ORBITER_HOOK_PROFILE` | `blocking` | Hook profile (`blocking`, `strict`, `observe`) |
@@ -48,9 +48,21 @@ node --test tests/e2e_antigravity_plugin.test.js
 agy plugin validate . --strict --json
 ```
 
+## Orbiter Dev Official Plugin Ecosystem
+
+All four official Orbiter Dev agent plugins share the same zero-dependency fail-closed security engine, Hosted OAuth 2.1 MCP endpoint (`https://mcp.orbiterdev.ai/mcp`), SHA-pinned CI and CodeQL v4 verification, and dual-OS mobile biometric sign-off (iOS Face ID and Android biometrics):
+
+| Platform | Official Plugin Repository |
+| :--- | :--- |
+| **Claude Code** | [orbiterdev-ai/claude-code-plugin](https://github.com/orbiterdev-ai/claude-code-plugin) |
+| **Cursor 3** | [orbiterdev-ai/cursor-plugin](https://github.com/orbiterdev-ai/cursor-plugin) |
+| **OpenAI Codex & ChatGPT** | [orbiterdev-ai/codex-plugin](https://github.com/orbiterdev-ai/codex-plugin) |
+| **Google Antigravity** | [orbiterdev-ai/antigravity-plugin](https://github.com/orbiterdev-ai/antigravity-plugin) |
+
 ## Links
 
 - Setup Guide: [https://orbiterdev.ai/setup](https://orbiterdev.ai/setup)
 - Documentation: [https://orbiterdev.ai/docs](https://orbiterdev.ai/docs)
 - Website: [https://orbiterdev.ai](https://orbiterdev.ai)
+- Security Policy: [SECURITY.md](./SECURITY.md)
 - License: [MIT](./LICENSE)
