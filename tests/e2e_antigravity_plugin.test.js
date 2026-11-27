@@ -412,7 +412,16 @@ test('3. Live Hosted Remote MCP HTTP probes (health, well-known metadata, OAuth 
   const oauthMetaRes = await fetch('https://mcp.orbiterdev.ai/.well-known/oauth-protected-resource');
   assert.equal(oauthMetaRes.status, 200);
   const oauthMeta = await oauthMetaRes.json();
-  assert.ok(oauthMeta.authorization_servers.includes('https://mcp.orbiterdev.ai'));
+  assert.ok(
+    Array.isArray(oauthMeta.authorization_servers)
+      && oauthMeta.authorization_servers.some((srv) => {
+        try {
+          return new URL(srv).origin === 'https://mcp.orbiterdev.ai';
+        } catch {
+          return false;
+        }
+      }),
+  );
 
   const mcpRes = await fetch('https://mcp.orbiterdev.ai/mcp', {
     method: 'POST',
