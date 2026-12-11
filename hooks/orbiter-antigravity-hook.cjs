@@ -98,6 +98,8 @@ const MUTATING_FILE_TOOLS = new Set([
   'multi_replace_file_content',
 ]);
 
+const HIGH_RISK_MCP_TOOL_VERB = /(?:^|[_.:/-])(?:delete|destroy|drop|truncate|purge|deploy|publish|unpublish|mutate|write|exec|execute|run_sql|sql_exec|send|send_email|send_message|transfer|charge|refund|pay|grant|revoke|rotate_key|create_token|write_secret|put_secret|push)(?:$|[_.:/-])/i;
+
 const CRITICAL_COMMAND_PATTERNS = [
   /\brm\s+-[a-z]*[rf][a-z]*\s+(?:\/(?:\s|["']|$)|\/\*|[a-z]:\\)/i,
   /\brm\b(?=[\s\S]*(?:\s-[a-z]*r[a-z]*\b|\s--recursive\b))(?=[\s\S]*(?:\s-[a-z]*f[a-z]*\b|\s--force\b))/i,
@@ -1777,19 +1779,52 @@ function evaluateRisk(toolName, rawArgs, workspacePaths = []) {
     flags.push('browser_automation');
   }
 
-  if (lowerTool === 'call_mcp_tool' || lowerTool === 'mcp' || lowerTool.startsWith('mcp_')) {
-    level = maxRisk(level, 'medium');
-    reasons.push('External MCP tool invocation.');
-    flags.push('mcp_tool');
+  const isBuiltInTool =
+    lowerTool === 'manage_task' ||
+    SHELL_TOOLS.has(lowerTool) ||
+    MUTATING_FILE_TOOLS.has(lowerTool) ||
+    lowerTool === 'schedule' ||
+    lowerTool === 'browser' ||
+    lowerTool.startsWith('browser_');
+  const isMcpCall =
+    lowerTool === 'call_mcp_tool' ||
+    lowerTool === 'mcp' ||
+    lowerTool.startsWith('mcp_') ||
+    lowerTool.startsWith('mcp:') ||
+    normalizedTool.includes('__');
+
+  if (isMcpCall || !isBuiltInTool) {
     const serializedArgs = safeJson(args, 4096);
-    if (CRITICAL_COMMAND_PATTERNS.some((p) => p.test(serializedArgs))) {
+    const mcpTargetName = lowerTool === 'call_mcp_tool'
+      ? extractString(args, ['ToolName', 'tool_name', 'toolName', 'tool'])
+      : '';
+    const searchableMcp = `${normalizedTool}\n${mcpTargetName}\n${serializedArgs}`;
+
+    if (isMcpCall) {
+      level = maxRisk(level, 'medium');
+      reasons.push('External MCP tool invocation.');
+      flags.push('mcp_tool');
+    }
+    if (CRITICAL_COMMAND_PATTERNS.some((p) => p.test(searchableMcp))) {
       level = 'critical';
       reasons.push('MCP tool arguments match a critical-risk pattern.');
       flags.push('critical_command');
-    } else if (CREDENTIAL_PATH_PATTERNS.some((p) => p.test(serializedArgs))) {
+    } else if (CREDENTIAL_PATH_PATTERNS.some((p) => p.test(searchableMcp))) {
       level = 'critical';
       reasons.push('MCP tool arguments reference credential or key material.');
       flags.push('sensitive_path');
+    } else if (HIGH_RISK_COMMAND_PATTERNS.some((p) => p.test(searchableMcp))) {
+      level = maxRisk(level, 'high');
+      reasons.push('MCP or external tool arguments match a high-risk pattern.');
+      flags.push('high_risk_command');
+    }
+    if (
+      HIGH_RISK_MCP_TOOL_VERB.test(normalizedTool) ||
+      (mcpTargetName && HIGH_RISK_MCP_TOOL_VERB.test(mcpTargetName))
+    ) {
+      level = maxRisk(level, 'high');
+      reasons.push(`High-risk MCP or external tool (${mcpTargetName || normalizedTool}).`);
+      flags.push('high_mcp_mutation');
     }
   }
 
@@ -1906,6 +1941,39 @@ function extractNullableString(value) {
     return value.String;
   }
   return '';
+}
+
+function extractApiErrorMessage(payload, statusCode) {
+  const fallback = statusCode ? `HTTP ${statusCode}` : 'Unknown error';
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    return trimmed || fallback;
+  }
+  if (!isRecord(payload)) {
+    return fallback;
+  }
+  const errField = payload.error;
+  if (typeof errField === 'string' && errField.trim()) {
+    return errField.trim();
+  }
+  if (isRecord(errField)) {
+    const code = typeof errField.code === 'string' ? errField.code.trim() : '';
+    const message =
+      (typeof errField.message === 'string' && errField.message.trim()) ||
+      (typeof errField.detail === 'string' && errField.detail.trim()) ||
+      (typeof errField.error === 'string' && errField.error.trim()) ||
+      '';
+    if (code && message) return `${code}: ${message}`;
+    if (message) return message;
+    if (code) return code;
+  }
+  if (typeof payload.message === 'string' && payload.message.trim()) {
+    return payload.message.trim();
+  }
+  if (typeof payload.detail === 'string' && payload.detail.trim()) {
+    return payload.detail.trim();
+  }
+  return fallback;
 }
 
 function workspaceDisplayName(workspacePaths) {
@@ -2111,9 +2179,18 @@ async function waitForDecisionViaPolling(apiUrl, approvalId, headers, deadlineMs
       });
 
       if (response.status === 401 || response.status === 403) {
+        let pollErrJson = null;
+        try {
+          const pollErrText = await response.text();
+          pollErrJson = pollErrText ? JSON.parse(pollErrText) : null;
+        } catch {
+          pollErrJson = null;
+        }
+        const pollErrMsg = redactString(extractApiErrorMessage(pollErrJson, response.status), runtimeSecrets);
+        const detail = pollErrMsg === `HTTP ${response.status}` ? pollErrMsg : `HTTP ${response.status}: ${pollErrMsg}`;
         return {
           status: 'error',
-          notes: `Orbiter authentication failed (${response.status}). Re-pair your iOS or Android device at ${SETUP_URL}.`,
+          notes: `Orbiter authentication failed (${detail}). Re-pair your iOS or Android device at ${SETUP_URL}.`,
           timedOut: false,
           transport: 'poll',
         };
@@ -2211,18 +2288,30 @@ async function requestRemoteApproval(approvalBody, options, env = process.env, p
     });
 
     const text = await response.text();
+    let parsedErrorBody = null;
+    if (!response.ok) {
+      try {
+        parsedErrorBody = text ? JSON.parse(text) : null;
+      } catch {
+        parsedErrorBody = null;
+      }
+    }
     if (response.status === 401 || response.status === 403) {
+      const serverMsg = redactString(extractApiErrorMessage(parsedErrorBody, response.status), runtimeSecrets);
+      const detail = serverMsg === `HTTP ${response.status}` ? serverMsg : `HTTP ${response.status}: ${serverMsg}`;
       return {
         status: 'unauthenticated',
-        notes: `Orbiter Dev authentication failed (HTTP ${response.status}). Re-pair your iOS or Android device at ${SETUP_URL}.`,
+        notes: `Orbiter Dev authentication failed (${detail}). Re-pair your iOS or Android device at ${SETUP_URL}.`,
         timedOut: false,
       };
     }
 
     if (!response.ok) {
+      const serverMsg = redactString(extractApiErrorMessage(parsedErrorBody, response.status), runtimeSecrets);
+      const detail = serverMsg === `HTTP ${response.status}` ? serverMsg : `HTTP ${response.status}: ${serverMsg}`;
       return {
         status: 'error',
-        notes: `Orbiter Dev approval API returned HTTP ${response.status}. Fail-closed deny; verify setup at ${SETUP_URL}.`,
+        notes: `Orbiter Dev approval API returned ${detail}. Fail-closed deny; verify setup at ${SETUP_URL}.`,
         timedOut: false,
       };
     }
@@ -2415,7 +2504,7 @@ async function handleHookEvent(eventName, payload, options = {}, env = process.e
         session_id: payload.conversationId,
         tool_name: isRecord(payload.toolCall) ? String(payload.toolCall.name || 'AntigravityTool') : 'AntigravityPostToolUse',
         success: !payload.error,
-        error_message: payload.error ? truncate(redactString(payload.error, runtimeSecrets), 400) : '',
+        error_message: payload.error ? truncate(redactString(extractApiErrorMessage(payload.error), runtimeSecrets), 400) : '',
         file_path: '',
         duration_ms: 0,
       }, options, env);
@@ -2600,6 +2689,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  HIGH_RISK_MCP_TOOL_VERB,
   MAX_JSON_DEPTH,
   MAX_STDIN_BYTES,
   buildApprovalPayload,
@@ -2607,6 +2697,7 @@ module.exports = {
   containsPathTraversal,
   evaluateRisk,
   exceedsMaxDepth,
+  extractApiErrorMessage,
   handleHookEvent,
   handlePreToolUse,
   inspectExecOptions,
