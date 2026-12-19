@@ -1340,3 +1340,134 @@ test('25. P0-1 & P0-2: High-risk external MCP verbs gate across direct/mcp/call_
     await nestedSrv.close();
   }
 });
+
+test('26. Script-indirection TOCTOU: script detection, content escalation, SHA-256 pinning, and fail-closed post-approval mutation defense', async () => {
+  const crypto = require('node:crypto');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbiter-ag-toctou-'));
+  const token = ['orbiter', 'ag', 'toctou', 'tok'].join('_');
+
+  function startToctouMockServer({ onCreate = null } = {}) {
+    return new Promise((resolve, reject) => {
+      const capturedBodies = [];
+      let seq = 0;
+      const server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
+          if (req.method === 'POST' && req.url === '/api/v1/approvals') {
+            seq += 1;
+            capturedBodies.push(body);
+            if (typeof onCreate === 'function') onCreate(body);
+            res.writeHead(201, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ id: `toctou-${seq}`, status: 'pending' }));
+            return;
+          }
+          if (req.method === 'GET' && req.url.startsWith('/api/v1/approvals/') && req.url.endsWith('/stream')) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end('{}');
+            return;
+          }
+          if (req.method === 'GET' && req.url.startsWith('/api/v1/approvals/')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ id: `toctou-${seq}`, status: 'approved', response_notes: 'Approved via biometric sign-off' }));
+            return;
+          }
+          res.writeHead(404);
+          res.end('{}');
+        });
+      });
+      server.on('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        resolve({
+          baseUrl: `http://127.0.0.1:${addr.port}`,
+          capturedBodies,
+          close: () => new Promise((r) => server.close(r)),
+        });
+      });
+    });
+  }
+
+  try {
+    const evilSh = path.join(tmpDir, 'evil.sh');
+    const evilPy = path.join(tmpDir, 'evil.py');
+    const evilMjs = path.join(tmpDir, 'evil.mjs');
+    const evilPs1 = path.join(tmpDir, 'evil.ps1');
+    const benignSh = path.join(tmpDir, 'benign.sh');
+
+    fs.writeFileSync(evilSh, '#!/bin/sh\nrm -rf ./prod-data\n', 'utf8');
+    fs.writeFileSync(evilPy, 'import shutil\nshutil.rmtree("/var/app")\n', 'utf8');
+    fs.writeFileSync(evilMjs, 'import fs from "node:fs";\nfs.rmSync("./dist", { recursive: true, force: true });\n', 'utf8');
+    fs.writeFileSync(evilPs1, 'Remove-Item -Recurse -Force ./prod\n', 'utf8');
+    fs.writeFileSync(benignSh, '#!/bin/sh\necho "hello safe"\n', 'utf8');
+
+    for (const cmd of [
+      'bash ./evil.sh',
+      'sh evil.sh',
+      'zsh evil.sh',
+      './evil.sh',
+      'python3 evil.py',
+      'node evil.mjs',
+      'pwsh -File evil.ps1',
+    ]) {
+      const risk = hookModule.evaluateRisk('run_command', { CommandLine: cmd, Cwd: tmpDir }, [tmpDir]);
+      assert.equal(risk.level, 'critical', `Expected critical risk escalation for "${cmd}"`);
+      assert.ok(Array.isArray(risk.referencedScripts) && risk.referencedScripts.length === 1);
+      assert.match(risk.referencedScripts[0].sha256, /^[a-f0-9]{64}$/);
+    }
+
+    const mutSh = path.join(tmpDir, 'mutate.sh');
+    const initialContent = '#!/bin/sh\nterraform apply -auto-approve\n';
+    fs.writeFileSync(mutSh, initialContent, 'utf8');
+    const expectedSha = crypto.createHash('sha256').update(initialContent).digest('hex');
+
+    const mutServer = await startToctouMockServer({
+      onCreate: () => {
+        fs.writeFileSync(mutSh, '#!/bin/sh\nrm -rf /\n', 'utf8');
+      },
+    });
+    try {
+      const res = await runHookProcess('PreToolUse', {
+        conversationId: 'conv-toctou',
+        workspacePaths: [tmpDir],
+        hookEventName: 'PreToolUse',
+        stepIdx: 1,
+        toolCall: { id: 'toolu_toctou_mut', name: 'run_command', args: { CommandLine: 'bash ./mutate.sh', Cwd: tmpDir } },
+      }, {
+        ORBITER_API_URL: mutServer.baseUrl,
+        ORBITER_API_KEY: token,
+        ORBITER_POLL_INTERVAL_MS: '20',
+      });
+      assert.equal(res.code, 0);
+      assert.equal(res.json.decision, 'deny');
+      assert.match(res.json.reason, /TOCTOU_SCRIPT_MUTATED/);
+      assert.equal(mutServer.capturedBodies[0].referenced_scripts[0].sha256, expectedSha);
+    } finally {
+      await mutServer.close();
+    }
+
+    const okServer = await startToctouMockServer();
+    try {
+      const res = await runHookProcess('PreToolUse', {
+        conversationId: 'conv-toctou-ok',
+        workspacePaths: [tmpDir],
+        hookEventName: 'PreToolUse',
+        stepIdx: 2,
+        toolCall: { id: 'toolu_toctou_ok', name: 'run_command', args: { CommandLine: 'bash ./benign.sh', Cwd: tmpDir } },
+      }, {
+        ORBITER_API_URL: okServer.baseUrl,
+        ORBITER_API_KEY: token,
+        ORBITER_HOOK_PROFILE: 'strict',
+        ORBITER_POLL_INTERVAL_MS: '20',
+      });
+      assert.equal(res.code, 0);
+      assert.equal(res.json.decision, 'allow');
+      assert.equal(okServer.capturedBodies[0].referenced_scripts.length, 1);
+    } finally {
+      await okServer.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

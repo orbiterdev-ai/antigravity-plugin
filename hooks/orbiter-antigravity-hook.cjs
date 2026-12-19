@@ -37,6 +37,19 @@ const DEFAULT_POLL_INTERVAL_MS = 2000;
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MAX_JSON_DEPTH = 64;
 const MAX_CREDENTIAL_FILE_BYTES = 64 * 1024;
+const MAX_SCRIPT_INSPECT_BYTES = 256 * 1024;
+const MAX_SCRIPT_HASH_BYTES = 32 * 1024 * 1024;
+
+const SCRIPT_FILE_EXT_RE = /\.(?:sh|bash|zsh|ksh|dash|ash|fish|py|js|mjs|cjs|ts|mts|cts|ps1|psm1|bat|cmd|rb|pl|php)$/i;
+const SHELL_SCRIPT_INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'source', '.']);
+const NODE_SCRIPT_INTERPRETERS = new Set(['node', 'nodejs', 'tsx', 'ts-node', 'bun', 'deno']);
+const OTHER_SCRIPT_INTERPRETERS = new Set(['perl', 'ruby', 'php']);
+const SYSTEM_BIN_PREFIX_RE = /^(?:\/(?:usr\/(?:local\/)?)?(?:s?bin)\/|[a-z]:\\windows\\system32\\)/i;
+
+const SCRIPT_CONTENT_CRITICAL_PATTERNS = [
+  /\bshutil\.rmtree\s*\(/i,
+  /\bfs\.(?:promises\.)?(?:rm|rmSync|rmdir|rmdirSync)\s*\([\s\S]{0,180}recursive\s*:\s*true/i,
+];
 
 const TARGET_PATH_KEYS = [
   'TargetFile',
@@ -1295,6 +1308,7 @@ function normalizeCommandSegments(command) {
     parsedSegments.push({
       raw: seg,
       rawTokens: tokRes.tokens,
+      execToken: unwrapped.tokens[0],
       execName,
       rawArgs: rest,
       globalFlags,
@@ -1306,6 +1320,611 @@ function normalizeCommandSegments(command) {
   }
 
   return { parsedSegments, normalizedLines };
+}
+
+function resolveScriptBaseDir(baseDirs = []) {
+  for (const dir of baseDirs) {
+    if (typeof dir === 'string' && dir.trim()) {
+      return path.resolve(dir.trim());
+    }
+  }
+  return process.cwd();
+}
+
+function resolveScriptPath(rawPath, baseDir) {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return '';
+  if (/^~[\\/]/.test(trimmed)) {
+    const home = os.homedir() || process.env.HOME || process.env.USERPROFILE || '';
+    if (home) {
+      return path.resolve(home, trimmed.slice(2));
+    }
+  }
+  return path.resolve(baseDir || process.cwd(), trimmed);
+}
+
+function isLocalScriptCandidatePath(tok) {
+  const value = String(tok || '').trim();
+  if (!value || value === '-') return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return false;
+  return (
+    value.startsWith('./') ||
+    value.startsWith('.\\') ||
+    value.startsWith('../') ||
+    value.startsWith('..\\') ||
+    value.startsWith('~/') ||
+    value.startsWith('~\\') ||
+    value.includes('/') ||
+    value.includes('\\') ||
+    SCRIPT_FILE_EXT_RE.test(value)
+  );
+}
+
+function isDirectScriptToken(execToken, baseDir) {
+  const trimmed = String(execToken || '').trim();
+  if (!trimmed || trimmed.startsWith('-')) return false;
+  if (
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('.\\') ||
+    trimmed.startsWith('../') ||
+    trimmed.startsWith('..\\') ||
+    trimmed.startsWith('~/') ||
+    trimmed.startsWith('~\\')
+  ) {
+    return true;
+  }
+  if (SCRIPT_FILE_EXT_RE.test(trimmed)) {
+    return true;
+  }
+  if ((trimmed.includes('/') || trimmed.includes('\\')) && !SYSTEM_BIN_PREFIX_RE.test(trimmed)) {
+    const resolved = resolveScriptPath(trimmed, baseDir);
+    try {
+      const st = fs.statSync(resolved);
+      if (st.isFile()) {
+        const fd = fs.openSync(resolved, 'r');
+        try {
+          const head = Buffer.alloc(2);
+          const n = fs.readSync(fd, head, 0, 2, 0);
+          return n === 2 && head[0] === 0x23 && head[1] === 0x21; // '#!'
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function extractReferencedScriptCandidates(parsedSegments, initialBaseDir = process.cwd(), depth = 0) {
+  const candidates = [];
+  let effectiveBaseDir = initialBaseDir || process.cwd();
+
+  for (const seg of parsedSegments) {
+    const execName = seg.execName || '';
+    const execToken = seg.execToken || (Array.isArray(seg.rawTokens) && seg.rawTokens[0]) || '';
+    const args = Array.isArray(seg.rawArgs) ? seg.rawArgs : [];
+
+    // Track working directory changes across chained segments (e.g., cd scripts && bash ./run.sh).
+    if ((execName === 'cd' || execName === 'pushd' || execName === 'set-location' || execName === 'sl') && args.length > 0) {
+      const targetDir = args.find((a) => a && !a.startsWith('-'));
+      if (targetDir && targetDir !== '-') {
+        effectiveBaseDir = resolveScriptPath(targetDir, effectiveBaseDir);
+      }
+      continue;
+    }
+
+    if (SHELL_SCRIPT_INTERPRETERS.has(execName)) {
+      let afterDoubleDash = false;
+      for (let i = 0; i < args.length; i += 1) {
+        const tok = args[i];
+        if (!afterDoubleDash && tok === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && (tok === '-c' || tok === '-command' || /^-[a-z]*c[a-z]*$/i.test(tok))) {
+          if (depth < 2 && args[i + 1]) {
+            const nested = normalizeCommandSegments(args[i + 1]);
+            candidates.push(...extractReferencedScriptCandidates(nested.parsedSegments, effectiveBaseDir, depth + 1));
+          }
+          break;
+        }
+        if (!afterDoubleDash && (tok === '-s' || /^-[a-z]*s[a-z]*$/.test(tok))) {
+          break;
+        }
+        if (!afterDoubleDash && (tok === '-o' || tok === '+o' || tok === '-O' || tok === '+O' || tok === '--rcfile' || tok === '--init-file')) {
+          i += 1;
+          continue;
+        }
+        if (!afterDoubleDash && (tok.startsWith('-') || tok.startsWith('+'))) {
+          continue;
+        }
+        if (tok && tok !== '-') {
+          candidates.push({ rawPath: tok, interpreter: execName, baseDir: effectiveBaseDir });
+        }
+        break;
+      }
+      continue;
+    }
+
+    if (/^(?:python(?:\d+(?:\.\d+)*)?|py|pypy3?)$/.test(execName)) {
+      let afterDoubleDash = false;
+      for (let i = 0; i < args.length; i += 1) {
+        const tok = args[i];
+        if (!afterDoubleDash && tok === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && tok === '-') {
+          break;
+        }
+        if (!afterDoubleDash && (tok === '-c' || tok === '-m' || /^-[a-z]*[cm]$/.test(tok))) {
+          break;
+        }
+        if (!afterDoubleDash && (tok === '-W' || tok === '-X' || tok === '--check-hash-based-pycs')) {
+          i += 1;
+          continue;
+        }
+        if (!afterDoubleDash && tok.startsWith('-')) {
+          continue;
+        }
+        if (tok && tok !== '-') {
+          candidates.push({ rawPath: tok, interpreter: execName, baseDir: effectiveBaseDir });
+        }
+        break;
+      }
+      continue;
+    }
+
+    if (NODE_SCRIPT_INTERPRETERS.has(execName)) {
+      const nodeValueFlags = new Set([
+        '-C', '--conditions', '--env-file', '--env-file-if-exists', '--input-type',
+        '--inspect-port', '--max-old-space-size', '--title', '--redirect-warnings',
+        '--watch-path', '--diagnostic-dir', '--cpu-prof-dir', '--cpu-prof-name',
+        '--heap-prof-dir', '--heap-prof-name', '--test-reporter', '--test-name-pattern',
+      ]);
+      const preloadFlags = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader']);
+      let afterDoubleDash = false;
+      let startIdx = 0;
+      if ((execName === 'bun' || execName === 'deno') && args[0] === 'run') {
+        startIdx = 1;
+      }
+      for (let i = startIdx; i < args.length; i += 1) {
+        const tok = args[i];
+        if (!afterDoubleDash && tok === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print')) {
+          break;
+        }
+        if (!afterDoubleDash && preloadFlags.has(tok)) {
+          const preloadTarget = args[i + 1];
+          if (preloadTarget && isLocalScriptCandidatePath(preloadTarget)) {
+            candidates.push({ rawPath: preloadTarget, interpreter: execName, baseDir: effectiveBaseDir });
+          }
+          i += 1;
+          continue;
+        }
+        if (!afterDoubleDash && /^--(?:require|import|loader|experimental-loader)=/.test(tok)) {
+          const preloadTarget = tok.slice(tok.indexOf('=') + 1);
+          if (preloadTarget && isLocalScriptCandidatePath(preloadTarget)) {
+            candidates.push({ rawPath: preloadTarget, interpreter: execName, baseDir: effectiveBaseDir });
+          }
+          continue;
+        }
+        if (!afterDoubleDash && nodeValueFlags.has(tok)) {
+          i += 1;
+          continue;
+        }
+        if (!afterDoubleDash && tok.startsWith('-')) {
+          continue;
+        }
+        if (tok && tok !== '-') {
+          candidates.push({ rawPath: tok, interpreter: execName, baseDir: effectiveBaseDir });
+        }
+        break;
+      }
+      continue;
+    }
+
+    if (execName === 'pwsh' || execName === 'powershell') {
+      const psValueFlags = new Set([
+        '-executionpolicy', '-ep', '-workingdirectory', '-wd', '-configurationname',
+        '-inputformat', '-outputformat', '-windowstyle', '-custompipename', '-settingsfile',
+      ]);
+      for (let i = 0; i < args.length; i += 1) {
+        const tok = args[i];
+        const low = tok.toLowerCase();
+        if (low === '-file' || low === '-f') {
+          if (args[i + 1]) {
+            candidates.push({ rawPath: args[i + 1], interpreter: execName, baseDir: effectiveBaseDir });
+          }
+          break;
+        }
+        if (low.startsWith('-file:') || low.startsWith('-f:')) {
+          const val = tok.slice(tok.indexOf(':') + 1);
+          if (val) {
+            candidates.push({ rawPath: val, interpreter: execName, baseDir: effectiveBaseDir });
+          }
+          break;
+        }
+        if (low === '-command' || low === '-c') {
+          if (depth < 2 && args[i + 1]) {
+            const nested = normalizeCommandSegments(args[i + 1]);
+            candidates.push(...extractReferencedScriptCandidates(nested.parsedSegments, effectiveBaseDir, depth + 1));
+          }
+          break;
+        }
+        if (low === '-encodedcommand' || low === '-e' || low === '-ec' || low === '-enc') {
+          break;
+        }
+        if (psValueFlags.has(low)) {
+          i += 1;
+          continue;
+        }
+        if (tok.startsWith('-')) {
+          continue;
+        }
+        if (isLocalScriptCandidatePath(tok)) {
+          candidates.push({ rawPath: tok, interpreter: execName, baseDir: effectiveBaseDir });
+        }
+        break;
+      }
+      continue;
+    }
+
+    if (OTHER_SCRIPT_INTERPRETERS.has(execName)) {
+      let afterDoubleDash = false;
+      for (let i = 0; i < args.length; i += 1) {
+        const tok = args[i];
+        if (!afterDoubleDash && tok === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && (tok === '-e' || tok === '-E' || tok === '-r')) {
+          break;
+        }
+        if (!afterDoubleDash && tok.startsWith('-')) {
+          continue;
+        }
+        if (tok && tok !== '-') {
+          candidates.push({ rawPath: tok, interpreter: execName, baseDir: effectiveBaseDir });
+        }
+        break;
+      }
+      continue;
+    }
+
+    if (isDirectScriptToken(execToken, effectiveBaseDir)) {
+      candidates.push({ rawPath: execToken, interpreter: 'direct', baseDir: effectiveBaseDir });
+    }
+  }
+
+  return candidates;
+}
+
+function hashScriptFileSync(targetPath, captureContent = true) {
+  let fd;
+  try {
+    const lstat = fs.lstatSync(targetPath);
+    if (!lstat.isFile() && !lstat.isSymbolicLink()) {
+      return { ok: false, nonRegularFile: true, error: 'non_regular_file' };
+    }
+    const stat = fs.statSync(targetPath);
+    if (!stat.isFile()) {
+      return { ok: false, nonRegularFile: true, error: 'non_regular_file' };
+    }
+    if (stat.size > MAX_SCRIPT_HASH_BYTES) {
+      return { ok: false, oversized: true, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs), error: 'script_too_large' };
+    }
+    fd = fs.openSync(targetPath, 'r');
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      return { ok: false, nonRegularFile: true, error: 'non_regular_file' };
+    }
+    const hasher = crypto.createHash('sha256');
+    const chunk = Buffer.allocUnsafe(65536);
+    const inspectChunks = [];
+    let inspectBytes = 0;
+    let totalRead = 0;
+    while (true) {
+      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+      if (totalRead > MAX_SCRIPT_HASH_BYTES) {
+        return { ok: false, oversized: true, size: totalRead, mtimeMs: Math.trunc(fstat.mtimeMs), error: 'script_too_large' };
+      }
+      const slice = bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
+      hasher.update(slice);
+      if (captureContent && inspectBytes < MAX_SCRIPT_INSPECT_BYTES) {
+        const take = Math.min(bytesRead, MAX_SCRIPT_INSPECT_BYTES - inspectBytes);
+        inspectChunks.push(Buffer.from(slice.subarray(0, take)));
+        inspectBytes += take;
+      }
+    }
+    return {
+      ok: true,
+      sha256: hasher.digest('hex'),
+      size: fstat.size,
+      mtimeMs: Math.trunc(fstat.mtimeMs),
+      content: captureContent ? Buffer.concat(inspectChunks).toString('utf8') : '',
+    };
+  } catch (err) {
+    return { ok: false, error: (err && err.code) || String(err && err.message ? err.message : err) };
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function inspectScriptContentRisk(contentText, displayName) {
+  if (!contentText) return null;
+  if (CRITICAL_COMMAND_PATTERNS.some((p) => p.test(contentText))) {
+    return {
+      level: 'critical',
+      flag: 'critical_script_content',
+      reason: `Referenced script (${displayName}) contains a destructive, exfiltration, or remote-execution critical-risk pattern.`,
+    };
+  }
+  if (SCRIPT_CONTENT_CRITICAL_PATTERNS.some((p) => p.test(contentText))) {
+    return {
+      level: 'critical',
+      flag: 'critical_script_content',
+      reason: `Referenced script (${displayName}) contains recursive filesystem deletion code.`,
+    };
+  }
+  if (CREDENTIAL_PATH_PATTERNS.some((p) => p.test(contentText))) {
+    return {
+      level: 'critical',
+      flag: 'critical_script_sensitive_ref',
+      reason: `Referenced script (${displayName}) accesses sensitive credentials or environment files.`,
+    };
+  }
+  if (HIGH_RISK_COMMAND_PATTERNS.some((p) => p.test(contentText))) {
+    return {
+      level: 'high',
+      flag: 'high_script_content',
+      reason: `Referenced script (${displayName}) contains a high-risk deploy, publish, database, or privilege pattern.`,
+    };
+  }
+  return null;
+}
+
+function pickHigherScriptFinding(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return (RISK_ORDER[b.level] ?? 0) > (RISK_ORDER[a.level] ?? 0) ? b : a;
+}
+
+function inspectAndPinReferencedScripts(command, baseDirs = [], preParsedSegments = null) {
+  if (!command || typeof command !== 'string') {
+    return { scripts: [], finding: null };
+  }
+  const initialBaseDir = resolveScriptBaseDir(baseDirs);
+  const parsedSegments = Array.isArray(preParsedSegments) ? preParsedSegments : normalizeCommandSegments(command).parsedSegments;
+  const rawCandidates = extractReferencedScriptCandidates(parsedSegments, initialBaseDir);
+  if (rawCandidates.length === 0) {
+    return { scripts: [], finding: null };
+  }
+
+  const seenResolved = new Set();
+  const scripts = [];
+  let highestFinding = null;
+
+  for (const candidate of rawCandidates) {
+    const resolvedPath = resolveScriptPath(candidate.rawPath, candidate.baseDir);
+    if (!resolvedPath || seenResolved.has(resolvedPath)) continue;
+    seenResolved.add(resolvedPath);
+    const displayName = path.basename(candidate.rawPath) || path.basename(resolvedPath) || 'script';
+
+    let lstat;
+    try {
+      lstat = fs.lstatSync(resolvedPath);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        scripts.push({
+          path: candidate.rawPath,
+          resolvedPath,
+          realpath: null,
+          sha256: null,
+          size: null,
+          mtimeMs: null,
+          interpreter: candidate.interpreter,
+          exists: false,
+          unreadable: false,
+          nonRegularFile: false,
+        });
+        continue;
+      }
+      scripts.push({
+        path: candidate.rawPath,
+        resolvedPath,
+        realpath: null,
+        sha256: null,
+        size: null,
+        mtimeMs: null,
+        interpreter: candidate.interpreter,
+        exists: true,
+        unreadable: true,
+        nonRegularFile: false,
+        error: err && err.code ? err.code : 'unreadable',
+      });
+      highestFinding = pickHigherScriptFinding(highestFinding, {
+        level: 'high',
+        flag: 'high_unreadable_script',
+        reason: `Referenced script (${displayName}) could not be inspected (${err && err.code ? err.code : 'unreadable'}).`,
+      });
+      continue;
+    }
+
+    let realpath;
+    try {
+      realpath = fs.realpathSync(resolvedPath);
+    } catch (err) {
+      scripts.push({
+        path: candidate.rawPath,
+        resolvedPath,
+        realpath: null,
+        sha256: null,
+        size: null,
+        mtimeMs: null,
+        interpreter: candidate.interpreter,
+        exists: true,
+        unreadable: true,
+        nonRegularFile: false,
+        error: err && err.code ? err.code : 'realpath_failed',
+      });
+      highestFinding = pickHigherScriptFinding(highestFinding, {
+        level: 'high',
+        flag: 'high_unreadable_script',
+        reason: `Referenced script (${displayName}) symlink/path resolution failed.`,
+      });
+      continue;
+    }
+
+    const hashed = hashScriptFileSync(realpath, true);
+    if (!hashed.ok) {
+      scripts.push({
+        path: candidate.rawPath,
+        resolvedPath,
+        realpath,
+        sha256: null,
+        size: typeof hashed.size === 'number' ? hashed.size : null,
+        mtimeMs: typeof hashed.mtimeMs === 'number' ? hashed.mtimeMs : null,
+        interpreter: candidate.interpreter,
+        exists: true,
+        unreadable: !hashed.nonRegularFile && !hashed.oversized,
+        nonRegularFile: Boolean(hashed.nonRegularFile),
+        oversized: Boolean(hashed.oversized),
+        error: hashed.error || 'unreadable',
+      });
+      highestFinding = pickHigherScriptFinding(highestFinding, {
+        level: hashed.nonRegularFile ? 'critical' : 'high',
+        flag: hashed.nonRegularFile ? 'critical_non_regular_script' : 'high_unreadable_script',
+        reason: hashed.nonRegularFile
+          ? `Referenced script (${displayName}) is not a regular file (possible FIFO/device TOCTOU vector).`
+          : `Referenced script (${displayName}) could not be hashed (${hashed.error || 'unreadable'}).`,
+      });
+      continue;
+    }
+
+    scripts.push({
+      path: candidate.rawPath,
+      resolvedPath,
+      realpath,
+      sha256: hashed.sha256,
+      size: hashed.size,
+      mtimeMs: hashed.mtimeMs,
+      interpreter: candidate.interpreter,
+      exists: true,
+      unreadable: false,
+      nonRegularFile: false,
+    });
+
+    if (lstat.isSymbolicLink() && baseDirs.length > 0 && isPathInsideRoots(resolvedPath, baseDirs) && !isPathInsideRoots(realpath, baseDirs)) {
+      highestFinding = pickHigherScriptFinding(highestFinding, {
+        level: 'high',
+        flag: 'high_script_symlink_escape',
+        reason: `Referenced script (${displayName}) symlink resolves outside the active workspace.`,
+      });
+    }
+
+    const contentFinding = inspectScriptContentRisk(hashed.content, displayName);
+    if (contentFinding) {
+      highestFinding = pickHigherScriptFinding(highestFinding, contentFinding);
+    }
+  }
+
+  return { scripts, finding: highestFinding };
+}
+
+function formatReferencedScriptsForAudit(scripts, zeroDataMode, runtimeSecrets = []) {
+  if (!Array.isArray(scripts) || scripts.length === 0) return [];
+  return scripts.map((s) => {
+    const entry = {
+      path: zeroDataMode ? path.basename(String(s.path || '')) : redactString(String(s.path || ''), runtimeSecrets),
+      sha256: s.sha256 || null,
+      size: typeof s.size === 'number' ? s.size : null,
+      mtime_ms: typeof s.mtimeMs === 'number' ? s.mtimeMs : null,
+      exists: Boolean(s.exists),
+    };
+    if (!zeroDataMode && s.realpath) {
+      entry.realpath = redactString(String(s.realpath), runtimeSecrets);
+    }
+    return entry;
+  });
+}
+
+function verifyReferencedScriptsPostApproval(pinnedScripts) {
+  if (!Array.isArray(pinnedScripts) || pinnedScripts.length === 0) {
+    return { ok: true };
+  }
+  for (const pin of pinnedScripts) {
+    const label = path.basename(String(pin.path || pin.resolvedPath || 'script'));
+    if (pin.unreadable || pin.nonRegularFile || pin.oversized) {
+      return {
+        ok: false,
+        code: 'TOCTOU_SCRIPT_MUTATED',
+        reason: `TOCTOU_SCRIPT_MUTATED: Referenced script (${label}) could not be verified as a readable regular file before approval. Failing closed.`,
+      };
+    }
+    if (!pin.exists) {
+      try {
+        fs.lstatSync(pin.resolvedPath);
+        return {
+          ok: false,
+          code: 'TOCTOU_SCRIPT_MUTATED',
+          reason: `TOCTOU_SCRIPT_MUTATED: Referenced script (${label}) materialized on disk during the approval window. Failing closed.`,
+        };
+      } catch (err) {
+        if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+          continue;
+        }
+        return {
+          ok: false,
+          code: 'TOCTOU_SCRIPT_MUTATED',
+          reason: `TOCTOU_SCRIPT_MUTATED: Referenced script (${label}) became unverifiable (${err && err.code ? err.code : 'error'}) during the approval window. Failing closed.`,
+        };
+      }
+    }
+
+    let currentRealpath;
+    try {
+      currentRealpath = fs.realpathSync(pin.resolvedPath);
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'TOCTOU_SCRIPT_MUTATED',
+        reason: `TOCTOU_SCRIPT_MUTATED: Referenced script (${label}) disappeared or became unreadable during the approval window (${err && err.code ? err.code : 'unreadable'}). Failing closed.`,
+      };
+    }
+    if (currentRealpath !== pin.realpath) {
+      return {
+        ok: false,
+        code: 'TOCTOU_SCRIPT_MUTATED',
+        reason: `TOCTOU_SCRIPT_MUTATED: Referenced script (${label}) symlink target or canonical realpath changed during the approval window. Failing closed.`,
+      };
+    }
+    const currentHash = hashScriptFileSync(currentRealpath, false);
+    if (!currentHash.ok) {
+      return {
+        ok: false,
+        code: 'TOCTOU_SCRIPT_MUTATED',
+        reason: `TOCTOU_SCRIPT_MUTATED: Referenced script (${label}) became unreadable or non-regular during the approval window (${currentHash.error || 'unreadable'}). Failing closed.`,
+      };
+    }
+    if (currentHash.sha256 !== pin.sha256) {
+      return {
+        ok: false,
+        code: 'TOCTOU_SCRIPT_MUTATED',
+        reason: `TOCTOU_SCRIPT_MUTATED: Referenced script (${label}) SHA-256 changed during the approval window (expected ${String(pin.sha256).slice(0, 12)}, got ${String(currentHash.sha256).slice(0, 12)}). Failing closed.`,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 function inspectExecOptions(parsedSegments, workspaceRoots = []) {
@@ -1665,6 +2284,7 @@ function evaluateRisk(toolName, rawArgs, workspacePaths = []) {
   const reasons = [];
   const flags = [];
   let level = 'low';
+  let referencedScripts = [];
 
   const command = extractCommand(args);
   const targets = extractAllTargetPaths(args);
@@ -1715,6 +2335,14 @@ function evaluateRisk(toolName, rawArgs, workspacePaths = []) {
 
   if (SHELL_TOOLS.has(lowerTool) || command) {
     const { parsedSegments, normalizedLines } = normalizeCommandSegments(command);
+    const scriptBaseDirs = [
+      extractString(args, ['Cwd', 'cwd', 'workingDirectory', 'WorkingDirectory']),
+      ...workspacePaths,
+    ].filter(Boolean);
+    const scriptInspection = inspectAndPinReferencedScripts(command, scriptBaseDirs, parsedSegments);
+    if (scriptInspection.scripts.length > 0) {
+      referencedScripts = scriptInspection.scripts;
+    }
     const searchable = `${command}\n${normalizedLines.join('\n')}\n${targets.join('\n')}`;
     const execOptionFinding = inspectExecOptions(parsedSegments, workspacePaths);
     if (CRITICAL_COMMAND_PATTERNS.some((p) => p.test(searchable))) {
@@ -1737,6 +2365,12 @@ function evaluateRisk(toolName, rawArgs, workspacePaths = []) {
       level = maxRisk(level, 'medium');
       reasons.push('Terminal command execution can mutate local or external state.');
       flags.push('terminal');
+    }
+
+    if (scriptInspection.finding) {
+      level = maxRisk(level, scriptInspection.finding.level);
+      reasons.push(scriptInspection.finding.reason);
+      flags.push(scriptInspection.finding.flag);
     }
 
     if (CREDENTIAL_PATH_PATTERNS.some((p) => p.test(searchable))) {
@@ -1838,7 +2472,9 @@ function evaluateRisk(toolName, rawArgs, workspacePaths = []) {
     reasons.push(`Tool ${normalizedTool} evaluated at ${level} risk.`);
   }
 
-  return { level, reasons, flags, isPassive: false };
+  return referencedScripts.length > 0
+    ? { level, reasons, flags, isPassive: false, referencedScripts }
+    : { level, reasons, flags, isPassive: false };
 }
 
 function shouldRequireApproval(risk, options) {
@@ -2013,12 +2649,23 @@ function buildApprovalPayload(payload, risk, env = process.env, extraSecrets = [
         ? `Antigravity ${toolName}: ${truncate(redactString(target, runtimeSecrets), 140)}`
         : `Antigravity ${toolName}`;
 
+  const referencedScriptsAudit = formatReferencedScriptsForAudit(
+    risk.referencedScripts,
+    zeroDataMode,
+    runtimeSecrets,
+  );
+  const pinnedSummary = referencedScriptsAudit
+    .filter((s) => s.sha256)
+    .map((s) => `${path.basename(s.path)}@${s.sha256.slice(0, 12)}`)
+    .join(', ');
+
   const description = zeroDataMode
     ? [
         risk.reasons.join(' '),
         '',
         `Tool: ${toolName}`,
         `Risk: ${risk.level}`,
+        ...(pinnedSummary ? [`Pinned scripts: ${pinnedSummary}`] : []),
         'Zero Data Mode active: tool arguments withheld locally.',
       ].join('\n')
     : [
@@ -2026,12 +2673,29 @@ function buildApprovalPayload(payload, risk, env = process.env, extraSecrets = [
         '',
         `Tool: ${toolName}`,
         `Risk: ${risk.level}`,
+        ...(pinnedSummary ? [`Pinned scripts: ${pinnedSummary}`] : []),
         `Redacted preview: ${redactString(safeJson(redactedArgs, 800), runtimeSecrets)}`,
       ].join('\n');
 
   const workspacePaths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
+  const toolInputContext = {
+    payload_mode: zeroDataMode ? 'zero_data' : 'redacted_preview',
+    preview,
+    hash: inputHash,
+    antigravity: {
+      conversation_id: conversationId,
+      step_idx: stepIdx,
+      hook_event_name: 'PreToolUse',
+      tool_name: toolName,
+      workspace_count: workspacePaths.length,
+      flags: risk.flags,
+    },
+  };
+  if (referencedScriptsAudit.length > 0) {
+    toolInputContext.referenced_scripts = referencedScriptsAudit;
+  }
 
-  return {
+  const approvalPayload = {
     action,
     description,
     diff_summary: '',
@@ -2042,21 +2706,13 @@ function buildApprovalPayload(payload, risk, env = process.env, extraSecrets = [
     workspace_name: workspaceDisplayName(workspacePaths),
     mcp_permission_id: idempotencyKey,
     tool_name: toolName,
-    tool_input_json: JSON.stringify({
-      payload_mode: zeroDataMode ? 'zero_data' : 'redacted_preview',
-      preview,
-      hash: inputHash,
-      antigravity: {
-        conversation_id: conversationId,
-        step_idx: stepIdx,
-        hook_event_name: 'PreToolUse',
-        tool_name: toolName,
-        workspace_count: workspacePaths.length,
-        flags: risk.flags,
-      },
-    }),
+    tool_input_json: JSON.stringify(toolInputContext),
     auto_approve: false,
   };
+  if (referencedScriptsAudit.length > 0) {
+    approvalPayload.referenced_scripts = referencedScriptsAudit;
+  }
+  return approvalPayload;
 }
 
 function parseSseBuffer(buffer) {
@@ -2459,6 +3115,15 @@ async function handlePreToolUse(payload, options, env = process.env) {
   const runtimeSecrets = collectRuntimeSecrets(env, creds && creds.token ? [creds.token] : []);
   const approvalBody = buildApprovalPayload(payload, risk, env, runtimeSecrets);
   const decision = await requestRemoteApproval(approvalBody, options, env, creds);
+  if (decision.status === 'approved') {
+    const toctouCheck = verifyReferencedScriptsPostApproval(risk.referencedScripts);
+    if (!toctouCheck.ok) {
+      return {
+        decision: 'deny',
+        reason: toctouCheck.reason,
+      };
+    }
+  }
   return mapDecisionToPreToolOutput(decision, options.fallback || env.ORBITER_HOOK_FALLBACK || 'deny', runtimeSecrets);
 }
 
@@ -2698,8 +3363,10 @@ module.exports = {
   evaluateRisk,
   exceedsMaxDepth,
   extractApiErrorMessage,
+  extractReferencedScriptCandidates,
   handleHookEvent,
   handlePreToolUse,
+  inspectAndPinReferencedScripts,
   inspectExecOptions,
   isInsideAnyWorkspace,
   isOrbiterSelfTool,
@@ -2715,4 +3382,5 @@ module.exports = {
   shouldRequireApproval,
   tokenizeShellSegment,
   validateApiUrl,
+  verifyReferencedScriptsPostApproval,
 };
